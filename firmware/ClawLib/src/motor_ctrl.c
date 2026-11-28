@@ -1,4 +1,6 @@
-// 控制层：合拢靠 500 ms 窗口测速判停，张开匀速回 0 点。
+// 最简控制层：
+//   合拢 = 定速开环发步，500 ms 滑动窗口的平均速度低于阈值并连续确认后停止；
+//   张开 = 梯形速度回到 0 点。
 #include "motor_ctrl.h"
 #include "motor_config.h"
 #include "drv8825.h"
@@ -7,7 +9,7 @@
 #include <math.h>
 
 #define DT (1.0f / (float)CTRL_HZ)
-// 50 个间隔 + 1 个槽，才能取到 50 次采样前的位置
+// 500 ms / 10 ms = 50 个间隔，多留 1 个槽才能取到 50 次采样前的位置
 #define WIN_SLOTS ((CLOSE_WIN_MS / CLOSE_SAMPLE_MS) + 1U)
 
 typedef enum
@@ -23,8 +25,8 @@ static volatile bool holding_flag;
 
 static bool enc_known;
 static uint16_t last_raw;
-static int32_t turns;   // 编码器累计计数
-static float rotor_now; // 方向对齐后的位置，合拢方向为正
+static int32_t turns;   // 编码器原始累计计数
+static float rotor_now; // 方向对齐后的位置（合拢方向为正）
 static float prev_rotor;
 static float zero_rotor;
 static float velocity; // rev/s，合拢方向为正
@@ -37,17 +39,6 @@ static uint32_t win_ms;
 static uint32_t win_fill;
 static uint32_t slow_cnt;
 static float open_start_err;
-
-// 状态文本
-static const char INFO_OPENED[] = "\033[32mOPENED\033[0m";
-static const char INFO_CLOSED[] = "\033[33mCLOSED\033[0m";
-static const char INFO_OPENING[] = "\033[36mOPENING\033[0m";
-static const char INFO_CLOSING[] = "\033[36mCLOSING\033[0m";
-static const char INFO_ENCODER_ERR[] = "\033[31mENCODER ERR\033[0m";
-
-// 夹爪状态
-static const char *base_info = INFO_OPENED;
-static const char *volatile info_text = INFO_OPENED;
 
 static float clampf(float v, float lim)
 {
@@ -68,7 +59,7 @@ static float pos_turns(void)
   return (rotor_now - zero_rotor) / (float)ENC_CPR;
 }
 
-// 读编码器：跨圈展开、方向对齐、速度低通，失败返回 false
+// 1 kHz 读取编码器：跨圈展开、方向对齐、速度低通。返回本拍是否有有效数据。
 static bool read_encoder(void)
 {
   uint16_t raw;
@@ -87,7 +78,7 @@ static bool read_encoder(void)
     return true;
   }
 
-  // 相邻采样不会转过半圈，用它修正跨圈
+  // 相邻有效采样间转动小于半圈，按半圈阈值修正跨圈
   int32_t delta = (int32_t)raw - (int32_t)last_raw;
   if (delta > (int32_t)(ENC_CPR / 2))
     delta -= (int32_t)ENC_CPR;
@@ -128,27 +119,18 @@ void Mc_Init(void)
   Drv8825_Init();
 }
 
-// 合拢结束：停步但不关驱动，靠保持力矩夹住
+// 合拢结束的统一出口：停步、保持使能（靠驱动器保持力矩夹住）。
 static void close_stop(void)
 {
   rate_cmd = 0.0f;
   Drv8825_SetRate(0.0f);
   mode = MC_IDLE;
   holding_flag = true;
-  base_info = INFO_CLOSED;
 }
 
 void Mc_Tick(void)
 {
-  // 编码器读失败时报故障，恢复后自动回到状态文本
-  if (read_encoder() == 0)
-  {
-    info_text = INFO_ENCODER_ERR;
-  }
-  else
-  {
-    info_text = base_info;
-  }
+  (void)read_encoder();
 
   if (mode == MC_IDLE)
   {
@@ -164,7 +146,7 @@ void Mc_Tick(void)
                      CLOSE_ACC_RPS2 * (float)STEPS_PER_REV * DT);
     Drv8825_SetRate(rate_cmd);
 
-    // 每 CLOSE_SAMPLE_MS 存一次位置，窗口填满前不判
+    // 每 CLOSE_SAMPLE_MS 记录一次位置；窗口填满前不做任何判定
     if (elapsed_ms - win_ms >= CLOSE_SAMPLE_MS)
     {
       win_ms = elapsed_ms;
@@ -205,25 +187,23 @@ void Mc_Tick(void)
     return;
   }
 
-  // MC_OPEN：匀速回零
+  // MC_OPEN：梯形速度回零
   {
     float err = pos_turns(); // 正 = 合拢侧
     float ad = fabsf(err);
     float err_mm = ad * LEAD_SCREW_MM;
 
-    // 匀速回零没有提前减速，不能再等速度降下来，到位只看距离
-    if (err_mm <= OPEN_TOL_MM)
+    if (err_mm <= OPEN_TOL_MM && fabsf(velocity) < OPEN_STOP_RPS)
     {
       rate_cmd = 0.0f;
       Drv8825_SetRate(0.0f);
-      Drv8825_Disable(); // 到 0 点后放开电机
+      Drv8825_Disable(); // 回到 0 点后释放电机
       mode = MC_IDLE;
       holding_flag = false;
-      base_info = INFO_OPENED;
       return;
     }
 
-    // 超时，或比起点还远（方向/零点不对）
+    // 超时，或比起点还远（方向/零点不对）：停下，不报告到位
     if (elapsed_ms > OPEN_MAX_MS ||
         ad > fabsf(open_start_err) + OPEN_RUNAWAY_MM / LEAD_SCREW_MM)
     {
@@ -232,14 +212,16 @@ void Mc_Tick(void)
       Drv8825_Disable();
       mode = MC_IDLE;
       holding_flag = false;
-      base_info = INFO_OPENED; // 停在半路，但驱动已放开
       return;
     }
 
-    // 匀速回零：方向按 err 的符号，速度固定，不做加减速
-    float cmd = (err > 0.0f) ? -OPEN_SPEED_RPS : OPEN_SPEED_RPS;
+    // 减速起点 = v²/(2a)；远处全速，进入这段后按 sqrt(2·a·d) 减速，到 0 正好停
+    float brake_rev = (OPEN_SPEED_RPS * OPEN_SPEED_RPS) / (2.0f * OPEN_DECEL_RPS2);
+    float cmd = (ad > brake_rev) ? OPEN_SPEED_RPS : sqrtf(2.0f * OPEN_DECEL_RPS2 * ad);
+    cmd = (err > 0.0f) ? -cmd : cmd;
 
-    rate_cmd = cmd * (float)STEPS_PER_REV;
+    rate_cmd = slewf(rate_cmd, cmd * (float)STEPS_PER_REV,
+                     OPEN_ACC_RPS2 * (float)STEPS_PER_REV * DT);
     Drv8825_SetRate(rate_cmd);
   }
 }
@@ -251,7 +233,7 @@ bool Mc_StartClose(void)
   bool ok = false;
   if (mode == MC_IDLE && !holding_flag)
   {
-    // 还没设 0 点，就把当前位置当 0 点
+    // 还没设 0 点：把当前位置当作 0 点（张开参考），再继续合拢
     if (!zeroed_flag)
     {
       zero_rotor = rotor_now;
@@ -266,7 +248,6 @@ bool Mc_StartClose(void)
     slow_cnt = 0U;
     holding_flag = false;
     mode = MC_CLOSE;
-    base_info = INFO_CLOSING;
     ok = true;
   }
   __set_PRIMASK(key);
@@ -286,14 +267,13 @@ bool Mc_StartOpen(void)
     open_start_err = pos_turns();
     holding_flag = false;
     mode = MC_OPEN;
-    base_info = INFO_OPENING;
     ok = true;
   }
   __set_PRIMASK(key);
   return ok;
 }
 
-// 只在静止且没夹持时有效
+// 把当前位置记为 0 点。只在静止、未夹持时有效。
 bool Mc_Zero(void)
 {
   uint32_t key = __get_PRIMASK();
@@ -307,10 +287,4 @@ bool Mc_Zero(void)
   }
   __set_PRIMASK(key);
   return ok;
-}
-
-// 状态文本：只在状态切换时改指针，读到的永远是完整字符串
-const char *Mc_InfoText(void)
-{
-  return info_text;
 }

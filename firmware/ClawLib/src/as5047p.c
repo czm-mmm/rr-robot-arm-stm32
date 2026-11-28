@@ -1,4 +1,4 @@
-// AS5047P：SPI2 由夹爪独占，只在 1 kHz 控制中断里读。
+// AS5047P 读取层：SPI2 由夹爪独占，所有帧只在 1 kHz 控制中断里读取。
 #include "as5047p.h"
 #include "claw_port.h"
 #include <stdbool.h>
@@ -13,7 +13,7 @@
 #define AS5047P_DIAG_FAULTS 0x0E00U
 #define SPI_POLL_LIMIT 2048U
 
-// 64 个 NOP 约 1 us，给片选建立、保持和帧间隔留余量
+// 72 MHz 下 64 个 NOP 约 1 us，为片选建立、保持和帧间间隔留出余量。
 static void chip_select_delay(void)
 {
   for (uint32_t i = 0U; i < 64U; ++i)
@@ -22,7 +22,7 @@ static void chip_select_delay(void)
   }
 }
 
-// 等待次数有上限，不依赖 SysTick
+// 中断内的等待次数有界，避免依赖低优先级 SysTick。
 static bool wait_flag(uint32_t mask, bool set)
 {
   for (uint32_t i = 0U; i < SPI_POLL_LIMIT; ++i)
@@ -36,7 +36,7 @@ static bool wait_flag(uint32_t mask, bool set)
   return false;
 }
 
-// 单帧读写，任何一步等不到都释放 CS，下次从新帧开始
+// 寄存器级单帧读取。所有等待失败都释放 CS，下一次读取从新帧开始。
 static bool fast_frame(uint16_t command, uint16_t *reply)
 {
   SPI_TypeDef *spi = CLAW_ENCODER_SPI;
@@ -46,7 +46,7 @@ static bool fast_frame(uint16_t command, uint16_t *reply)
     HAL_GPIO_WritePin(ENC_CS_N_GPIO_Port, ENC_CS_N_Pin, GPIO_PIN_SET);
     return false;
   }
-  // 先读 DR 再读 SR，清掉残留数据和 OVR
+  // 先读 DR 后读 SR，清除遗留的接收数据和 OVR，再单独开始下一帧。
   (void)spi->DR;
   (void)spi->SR;
   chip_select_delay();
@@ -69,7 +69,7 @@ static bool fast_frame(uint16_t command, uint16_t *reply)
   return true;
 }
 
-// 16 位折叠异或，结果 0 = 偶校验通过
+// 16 位异或折叠，结果为 0 表示偶校验通过。
 static uint16_t parity(uint16_t value)
 {
   value ^= value >> 8;
@@ -85,7 +85,7 @@ static uint16_t read_command(uint16_t address)
   return command | (uint16_t)(parity(command) << 15);
 }
 
-// 先发命令，再用 NOP 时钟取回，避免拿到上一帧的数据
+// 先发读命令，再以 NOP 时钟取回响应，避免把上一帧的数据当成当前寄存器。
 static bool read_register(uint16_t address, uint16_t *reply)
 {
   uint16_t ignored;
@@ -135,7 +135,7 @@ static AS5047P_Status read_angle(uint16_t *angle)
     return AS5047P_MAGNET_ERROR;
   }
 
-  // 两组都有效才更新位置，失败时调用方沿用旧值
+  // 两组响应都有效才更新位置，失败时调用方沿用旧值
   *angle = angle_reply & AS5047P_DATA_MASK;
   return AS5047P_OK;
 }

@@ -12,7 +12,8 @@ typedef enum
   AS5047P_MAGNET_ERROR
 } AS5047P_Status;
 
-// 控制中断里调用，校验通过才更新角度
+// 控制中断内调用：四帧读取角度与 DIAAGC，检查奇偶校验、EF 和磁场诊断。
+// 只有全部有效才更新角度，避免把错误帧当作位置。
 AS5047P_Status AS5047P_FastRead(uint16_t *angle);
 
 #endif

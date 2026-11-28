@@ -1,14 +1,13 @@
-// AS5600 磁编码器：把 12 位原始角度展开成可以超过 360° 的连续角度。
 #include "AS5600.h"
 
 extern I2C_HandleTypeDef hi2c1;
 extern I2C_HandleTypeDef hi2c2;
 
-// 每个编码器的状态，0 = 大臂，1 = 小臂
-static uint16_t last_raw[2] = {0};     // 上一次的12位原始值
-static int32_t total_count[2] = {0};   // 累加计数，一圈为4096
-static uint8_t first_read[2] = {1, 1}; // 是否初次读取
-static int16_t error[2] = {-60, 85};   // 零点偏移
+// 每个编码器独立保存状态
+static uint16_t last_raw[2] = {0};
+static int32_t total_count[2] = {0};
+static uint8_t first_read[2] = {1, 1};
+static int16_t error[2] = {-58, 85};
 
 // 读取原始值
 int16_t AS5600_Read(uint8_t id)
@@ -61,7 +60,7 @@ uint8_t AS5600_ReadTotalAngle(uint8_t id, float *angle)
     // 计算角度变化量
     delta = (int32_t)raw - last_raw[index];
 
-		// 相邻两次之间如果超过半圈，认为跨了360度
+    // 处理跨越 360° 的情况
     if (delta > 2048)
       delta -= 4096;
     else if (delta < -2048)
@@ -71,7 +70,7 @@ uint8_t AS5600_ReadTotalAngle(uint8_t id, float *angle)
     last_raw[index] = raw;
   }
 
-  // 转换为累计角度+零点偏移
+  // 转换为累计角度
   *angle = (total_count[index] * 360.0f / 4096.0f) + error[index];
 
   return 1;

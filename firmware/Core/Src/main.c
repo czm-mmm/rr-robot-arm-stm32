@@ -44,12 +44,17 @@
 #define ARM_SMALL 2
 
 // 大臂限制
-#define RR_BIG_MIN (-22.0f)
-#define RR_BIG_MAX (202.0f)
+#define RR_BIG_MIN (-30.0f)
+#define RR_BIG_MAX (210.0f)
 
 // 大小臂夹角不小于35度
 #define RR_MIN_ANGLE (35.0f)
 #define RR_SAFE_DIFF (180.0f - RR_MIN_ANGLE)
+
+#define MOTOR_MIN_SPEED 0.05f
+#define MOTOR_MAX_SPEED 1.5f
+#define MOTOR_STEP_COUNT 6400.0f
+#define MOTOR_TIMER_CLK 18000000.0f
 
 /* USER CODE END PD */
 
@@ -70,28 +75,23 @@ TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim4;
 
 UART_HandleTypeDef huart1;
-DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
 
 // 串口接收
 uint8_t uart_rx_char;
-char rx_buffer[31];
+char rx_buffer[100];
 uint8_t rx_buffer_index = 0;
 
 // 输入指令后，输出的信息
 char control_info_buffer[256];
 
 // 返回的数据
-char tx_buffer[600];
-static volatile uint8_t tx_busy = 0; // DMA 正在发送，缓冲区不可改
+char tx_buffer[512];
 
 volatile uint8_t uart_flag = 0;
 
-uint32_t speed_changed_tick = 0;
-uint32_t uart_trans_tick = 0;
-
-// 起始角度
+// 开始转的角度
 float start_angle1 = 0;
 float start_angle2 = 0;
 
@@ -107,28 +107,14 @@ float target_angle2 = 0;
 float target_speed1 = 0;
 float target_speed2 = 0;
 
-// 当前旋转方向
-uint8_t direction1 = 1;
-uint8_t direction2 = 1;
-
-// 预计的旋转角度
-float expect_diff_raw1 = 0;
-float expect_diff_raw2 = 0;
-
-// 实际上的旋转角度
-float real_diff1 = 0;
-float real_diff2 = 0;
-
-// 旋转角度之差
-float angle_error1 = 0;
-float angle_error2 = 0;
+uint32_t speed_changed_tick = 0;
+uint32_t uart_trans_tick = 0;
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_TIM2_Init(void);
@@ -195,13 +181,6 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   }
 }
 
-// 串口DMA发送完成
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
-{
-  if (huart->Instance == USART1)
-    tx_busy = 0;
-}
-
 // RR解算
 uint8_t RR_IK(float x, float y, float L1, float L2, uint8_t solution, float *angle1, float *angle2)
 {
@@ -256,7 +235,7 @@ uint8_t RR_IK(float x, float y, float L1, float L2, uint8_t solution, float *ang
   return 1;
 }
 
-// 将角度折算到0~180度
+// 将角度折算到 0~180 度
 static float RR_FoldAngle(float angle)
 {
   float a = fmodf(angle, 360.0f);
@@ -273,7 +252,13 @@ static float RR_FoldAngle(float angle)
 // 计算目标累加角度
 // 例如从280，-220转到-280 -220时，小臂都是90度，但实际上小臂需要逆时针转360度
 // 这个函数判断如何转才不会和大臂有冲突
-uint8_t RR_GetTarget(float target1, float target2, float current1, float current2, float *out1, float *out2)
+uint8_t RR_GetTarget(
+    float target1,
+    float target2,
+    float current1,
+    float current2,
+    float *out1,
+    float *out2)
 {
   // 值限制在-180~180
   while (target1 < -180.0f || target1 > +180.0f)
@@ -291,14 +276,22 @@ uint8_t RR_GetTarget(float target1, float target2, float current1, float current
       target2 -= 360.0f;
   }
 
+  // 检查输入范围
+  if (current1 < RR_BIG_MIN || current1 > RR_BIG_MAX)
+    return 0;
+
+  // 检查当前姿态是否合法
   float current_diff = current2 - current1;
+
+  if (RR_FoldAngle(current_diff) > RR_SAFE_DIFF)
+    return 0;
 
   // 检查目标姿态是否合法
   if (RR_FoldAngle(target2 - target1) > RR_SAFE_DIFF)
     return 0;
 
-  // 起始姿态可能落在±SAFE_DIFF之外的冗余区，按最近的360倍数取band
-  float band = roundf(current_diff / 360.0f);
+  // 当前姿态所在的安全区间
+  float band = floorf((current_diff + RR_SAFE_DIFF) / 360.0f);
 
   float lower = -RR_SAFE_DIFF + 360.0f * band;
   float upper = RR_SAFE_DIFF + 360.0f * band;
@@ -310,7 +303,7 @@ uint8_t RR_GetTarget(float target1, float target2, float current1, float current
   float best1 = 0.0f;
   float best2 = 0.0f;
 
-  // 大臂只需要检查相差-360 0 +360的情况
+  // 大臂只需要检查相差 -360、0、+360 的情况
   for (int k1 = -1; k1 <= 1; k1++)
   {
     float candidate1 = target1 + 360.0f * k1;
@@ -369,7 +362,6 @@ void Arm_Speed(uint8_t motor, uint8_t direction, float speed)
   uint32_t arr;
   uint32_t ccr;
 
-	// 速度为0时停止PWM
   if (speed == 0.0f)
   {
     if (motor == ARM_BIG)
@@ -378,8 +370,7 @@ void Arm_Speed(uint8_t motor, uint8_t direction, float speed)
       HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_1);
   }
 
-	// 限制速度
-  if (speed < 0.05f || speed > 1.5f)
+  if (speed < MOTOR_MIN_SPEED || speed > MOTOR_MAX_SPEED)
     return;
 
   // 选择电机
@@ -399,29 +390,25 @@ void Arm_Speed(uint8_t motor, uint8_t direction, float speed)
     direction = !direction;
   }
 
-  // 计算ARR和CCR
-	// f = 6400 * speed = 时钟频率 / ((PSC + 1) * (ARR + 1))
-	// ARR = 时钟频率 / ((PSC + 1) / (6400 * speed) - 1
-	// 定时器预分频3，72/(3+1)=18MHz
-	// 电机6400个脉冲转一圈，需要频率为6400*speed
-  arr = (uint32_t)(18000000 / (6400 * speed)) - 1;
-	// ccr为arr一半，产生50%占空比的方波
+  // 计算 ARR 和 CCR
+  arr = (uint32_t)(MOTOR_TIMER_CLK / (MOTOR_STEP_COUNT * speed)) - 1;
+
   ccr = (arr + 1) / 2;
 
-  // 停止当前PWM
+  // 停止当前 PWM
   HAL_TIM_PWM_Stop(htim, channel);
 
   // 设置方向
   HAL_GPIO_WritePin(dir_port, dir_pin, direction ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
-  // 设置PWM参数
+  // 设置 PWM 参数
   __HAL_TIM_SET_AUTORELOAD(htim, arr);
   __HAL_TIM_SET_COMPARE(htim, channel, ccr);
 
   // 清零计数器
   __HAL_TIM_SET_COUNTER(htim, 0);
 
-  // 启动PWM
+  // 启动 PWM
   HAL_TIM_PWM_Start(htim, channel);
 
   return;
@@ -430,9 +417,9 @@ void Arm_Speed(uint8_t motor, uint8_t direction, float speed)
 /* USER CODE END 0 */
 
 /**
-  * @brief  The application entry point.
-  * @retval int
-  */
+ * @brief  The application entry point.
+ * @retval int
+ */
 int main(void)
 {
 
@@ -458,7 +445,6 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_DMA_Init();
   MX_I2C1_Init();
   MX_I2C2_Init();
   MX_TIM2_Init();
@@ -469,12 +455,10 @@ int main(void)
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
 
-  HAL_Delay(100);
-
   // 开启串口中断
   HAL_UART_Receive_IT(&huart1, &uart_rx_char, 1);
 
-  HAL_UART_Transmit(&huart1, (uint8_t *)"\033[H\033[2J", 7, 100);
+  HAL_UART_Transmit(&huart1, (uint8_t *)"\033[2J", 4, 100);
 
   // 停止电机
   Arm_Speed(ARM_BIG, 1, 0.0);
@@ -483,7 +467,7 @@ int main(void)
   // 读一次角度
   if (AS5600_ReadTotalAngle(ARM_BIG, &current_angle1) == 0 || AS5600_ReadTotalAngle(ARM_SMALL, &current_angle2) == 0)
   {
-    HAL_UART_Transmit(&huart1, (uint8_t *)"\033[31mCAN NOT READ ANGLE\r\n\033[0m", 29, 100);
+    HAL_UART_Transmit(&huart1, (uint8_t *)"CAN NOT READ ANGLE\r\n", 20, 100);
     while (1)
     {
       HAL_Delay(1);
@@ -491,19 +475,16 @@ int main(void)
   }
 
   // 初始化
-  // 相当于HOME干的事
+  // 相当于HOME的内容
   do
   {
     float angle1, angle2;
-    // 运动到90度，90度的位置
     uint8_t target_calc_ok = RR_GetTarget(90, 90, current_angle1, current_angle2, &angle1, &angle2);
     if (target_calc_ok)
     {
       // 设置为目标
       start_angle1 = current_angle1;
       start_angle2 = current_angle2;
-      expect_diff_raw1 = 0;
-      expect_diff_raw2 = 0;
       target_angle1 = angle1;
       target_angle2 = angle2;
 
@@ -511,7 +492,7 @@ int main(void)
     }
     else
     {
-      HAL_UART_Transmit(&huart1, (uint8_t *)"\033[31mCAN NOT GO HOME\r\n\033[0m", 29, 100);
+      HAL_UART_Transmit(&huart1, (uint8_t *)"CAN NOT GO HOME\r\n", 20, 100);
       while (1)
       {
         HAL_Delay(1);
@@ -564,7 +545,7 @@ int main(void)
           }
           else
           {
-            sprintf(control_info_buffer, "\033[31mCAN NOT CLOSE\033[0m");
+            sprintf(control_info_buffer, "CAN NOT CLOSE");
           }
         }
         // 夹爪设置零点
@@ -576,7 +557,7 @@ int main(void)
           }
           else
           {
-            sprintf(control_info_buffer, "\033[31mCAN NOT ZERO\033[0m");
+            sprintf(control_info_buffer, "CAN NOT ZERO");
           }
         }
         else
@@ -595,7 +576,7 @@ int main(void)
           }
           else
           {
-            sprintf(control_info_buffer, "\033[31mCAN NOT OPEN\033[0m");
+            sprintf(control_info_buffer, "CAN NOT OPEN");
           }
         }
         else
@@ -609,22 +590,19 @@ int main(void)
         if (strcmp(cmd, "HOME") == 0)
         {
           float angle1, angle2;
-          // 运动到90度，90度的位置
           uint8_t target_calc_ok = RR_GetTarget(90, 90, current_angle1, current_angle2, &angle1, &angle2);
           if (target_calc_ok)
           {
             // 设置为目标
             start_angle1 = current_angle1;
             start_angle2 = current_angle2;
-            expect_diff_raw1 = 0;
-            expect_diff_raw2 = 0;
             target_angle1 = angle1;
             target_angle2 = angle2;
-            sprintf(control_info_buffer, "\033[32mOK\033[0m");
+            sprintf(control_info_buffer, "OK");
           }
           else
           {
-            sprintf(control_info_buffer, "\033[31mCALC TARGET ERR\033[0m");
+            sprintf(control_info_buffer, "CALC TARGET ERR");
           }
         }
         else
@@ -647,19 +625,17 @@ int main(void)
             uint8_t target_calc_ok = RR_GetTarget(raw_angle1, raw_angle2, current_angle1, current_angle2, &angle1, &angle2);
             if (target_calc_ok)
             {
-              sprintf(control_info_buffer, "FROM%7.2f %7.2f\r\nTO  %7.2f %7.2f", (float)current_angle1, (float)current_angle2, (float)angle1, (float)angle2);
+              sprintf(control_info_buffer, "FROM\t%.02f\t%.02f\r\nTO\t%.02f\t%.02f", (float)current_angle1, (float)current_angle2, (float)angle1, (float)angle2);
 
               // 设置为目标
               start_angle1 = current_angle1;
               start_angle2 = current_angle2;
-              expect_diff_raw1 = 0;
-              expect_diff_raw2 = 0;
               target_angle1 = angle1;
               target_angle2 = angle2;
             }
             else
             {
-              sprintf(control_info_buffer, "\033[31mCALC TARGET ERR\033[0m");
+              sprintf(control_info_buffer, "CALC TARGET ERR");
             }
           }
         }
@@ -686,24 +662,22 @@ int main(void)
               uint8_t target_calc_ok = RR_GetTarget(raw_angle1, raw_angle2, current_angle1, current_angle2, &angle1, &angle2);
               if (target_calc_ok)
               {
-                sprintf(control_info_buffer, "FROM%7.2f %7.2f\r\nTO  %7.2f %7.2f", (float)current_angle1, (float)current_angle2, (float)angle1, (float)angle2);
+                sprintf(control_info_buffer, "FROM\t%.02f\t%.02f\r\nTO\t%.02f\t%.02f", (float)current_angle1, (float)current_angle2, (float)angle1, (float)angle2);
 
                 // 设置为目标
                 start_angle1 = current_angle1;
                 start_angle2 = current_angle2;
-                expect_diff_raw1 = 0;
-                expect_diff_raw2 = 0;
                 target_angle1 = angle1;
                 target_angle2 = angle2;
               }
               else
               {
-                sprintf(control_info_buffer, "\033[31mCALC TARGET ERR\033[0m");
+                sprintf(control_info_buffer, "CALC TARGET ERR");
               }
             }
             else
             {
-              sprintf(control_info_buffer, "\033[31mCALC IK ERR\033[0m");
+              sprintf(control_info_buffer, "CALC IK ERR");
             }
           }
         }
@@ -717,18 +691,14 @@ int main(void)
         // 直接停止运动
         if (strcmp(cmd, "STOP") == 0)
         {
-          expect_diff_raw1 = 0;
-          expect_diff_raw2 = 0;
-          start_angle1 = current_angle1;
-          start_angle2 = current_angle2;
           target_angle1 = current_angle1;
           target_angle2 = current_angle2;
-          sprintf(control_info_buffer, "\033[33mSTOPPED\033[0m");
+          sprintf(control_info_buffer, "STOPPED");
         }
         // 输出信息
         else if (strcmp(cmd, "STATUS") == 0)
         {
-          sprintf(control_info_buffer, "CURRENT ANGLE %7.2f %7.2f\r\nTARGET ANGLE  %7.2f %7.2f\r\nSPEED (r/s)   %7.2f %7.2f", current_angle1, current_angle2, target_angle1, target_angle2, target_speed1, target_speed2);
+          sprintf(control_info_buffer, "CURRENT ANGLE\t%.2f\t%.2f\r\nTARGET ANGLE\t%.2f\t%.2f\r\nSPEED (r/s)\t%.2f\t%.2f", current_angle1, current_angle2, target_angle1, target_angle2, target_speed1, target_speed2);
         }
         else
         {
@@ -742,7 +712,7 @@ int main(void)
       }
 
       if (unknown_flag)
-        sprintf(control_info_buffer, "\033[31mUNKNOWN CMD\033[0m");
+        sprintf(control_info_buffer, "UNKNOWN CMD");
 
       rx_buffer_index = 0;
       uart_flag = 0;
@@ -750,46 +720,10 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
-    // 5ms刷新一次
-    if (now - speed_changed_tick >= 5)
+    // 1ms刷新一次电机速度
+    if (now - speed_changed_tick >= 1)
     {
-      // 判断是否打滑
-
-      // 预期运行距离，使用上次的速度计算
-      expect_diff_raw1 += target_speed1 * (now - speed_changed_tick) * (direction1 ? 1 : -1);
-      expect_diff_raw2 += target_speed2 * (now - speed_changed_tick) * (direction2 ? 1 : -1);
-
-      // 实际运行距离
-      real_diff1 = current_angle1 - start_angle1;
-      real_diff2 = current_angle2 - start_angle2;
-
       speed_changed_tick = now;
-
-      // 对比预期位移和实际位移
-      {
-        // 原始值 / 1000ms * 360° * (14齿 : 80齿)
-        float expect_diff1 = expect_diff_raw1 / 1000.0f * 360.0f * (14.0f / 80.0f);
-        float expect_diff2 = expect_diff_raw2 / 1000.0f * 360.0f * (14.0f / 80.0f);
-
-        angle_error1 = real_diff1 - expect_diff1;
-        angle_error2 = real_diff2 - expect_diff2;
-
-        // 预期位移与实际位移相差超过10度
-        if ((fabsf(angle_error1) > 10.0f) || (fabsf(angle_error2) > 10.0f))
-        {
-          // 停止在此位置
-          expect_diff_raw1 = 0;
-          expect_diff_raw2 = 0;
-          start_angle1 = current_angle1;
-          start_angle2 = current_angle2;
-          target_angle1 = current_angle1;
-          target_angle2 = current_angle2;
-
-          sprintf(control_info_buffer, "\033[31mARM ERR\033[0m");
-        }
-      }
-			
-			// 计算速度
 
       // 离起点的距离（绝对值）
       float start_error1_abs = fabsf(start_angle1 - current_angle1);
@@ -803,9 +737,9 @@ int main(void)
       float target_error1_abs = fabsf(target_error1);
       float target_error2_abs = fabsf(target_error2);
 
-      // 起始前20度加速，后20度减速
-      float speed1 = 1.0f * fminf(start_error1_abs / 20.0f, target_error1_abs / 20.0f);
-      float speed2 = 1.0f * fminf(start_error2_abs / 20.0f, target_error2_abs / 20.0f);
+      // 起始前20度加速，后40度减速
+      float speed1 = 1.0f * fminf(start_error1_abs / 20.0f, target_error1_abs / 40.0f);
+      float speed2 = 1.0f * fminf(start_error2_abs / 20.0f, target_error2_abs / 40.0f);
 
       // 限制最大速度
       if (speed1 > 1.0f)
@@ -837,63 +771,56 @@ int main(void)
         speed2 = 0.05f;
 
       // 防抖
-      // 编码器±3的位置
-      if (target_error1_abs < 0.28)
+      if (target_error1_abs < 0.5)
         speed1 = 0.0f;
-      if (target_error2_abs < 0.28)
+      if (target_error2_abs < 0.5)
         speed2 = 0.0f;
-
-      direction1 = target_error1 > 0;
-      direction2 = target_error2 > 0;
 
       // 大臂电机
       if (fabsf(speed1 - target_speed1) > 0.01)
       {
         target_speed1 = speed1;
-        Arm_Speed(ARM_BIG, direction1, target_speed1);
+        Arm_Speed(ARM_BIG, target_error1 < 0 ? 0 : 1, speed1);
       }
 
       // 小臂电机
       if (fabsf(speed2 - target_speed2) > 0.01)
       {
         target_speed2 = speed2;
-        Arm_Speed(ARM_SMALL, direction2, target_speed2);
+        Arm_Speed(ARM_SMALL, target_error2 < 0 ? 0 : 1, speed2);
       }
 
-      // 50ms刷新一次终端
-      if (now - uart_trans_tick >= 50 && !tx_busy)
+      // 100ms刷新一次终端
+      if (now - uart_trans_tick >= 100)
       {
         uart_trans_tick = now;
-        char current_angle1_str[12];
-        char current_angle2_str[12];
-        sprintf(current_angle1_str, "%7.2f", current_angle1);
-        sprintf(current_angle2_str, "%7.2f", current_angle2);
+        char current_angle1_str[8];
+        char current_angle2_str[8];
+        sprintf(current_angle1_str, "%.02f", current_angle1);
+        sprintf(current_angle2_str, "%.02f", current_angle2);
         sprintf(tx_buffer,
-                "\033[H\033[2J" // 回原点，清屏
-                "\033[90m+------------------------------+\r\n" // -
-                "|\033[0m%s \033[90m->\033[0m %7.2f \033[90m[\033[0m%4.2f \033[90mr/s] |\r\n" // 大臂信息
-                "|\033[0m%s \033[90m->\033[0m %7.2f \033[90m[\033[0m%4.2f \033[90mr/s] |\r\n" // 小臂信息
-                "|\033[0mCLAW %-34s\033[90m|\033[0m\r\n"                                      // 夹爪状态
-                "\033[90m+------------------------------+\r\n" // -
-                "|\033[0m%-30s\033[90m|\r\n" // 串口输入
-                "+------------------------------+\033[0m\r\n" // -
-                "%s" // 返回的信息
-                "\033[0J", // 清除光标之后的内容
-                arm_big_angle_ok ? current_angle1_str : "UNKNOWN", target_angle1, target_speed1,   // 当前角度 目标角度 当前速度
-                arm_small_angle_ok ? current_angle2_str : "UNKNOWN", target_angle2, target_speed2, // 当前角度 目标角度 当前速度
-                claw_info_text(),                                                                  // 夹爪状态
-                rx_buffer,                                                                         // 串口输入
-                control_info_buffer);                                                              // 返回的信息
-        tx_busy = 1;
-				
-				// 通过DMA发送，否则这里大概会消耗40ms
-        if (HAL_UART_Transmit_DMA(&huart1, (uint8_t *)tx_buffer, strlen(tx_buffer)) != HAL_OK)
-				{
-          tx_busy = 0;
-				}
+                "\033[H" // 清屏
+                "--------------------\033[K\r\n"
+                "%s -> %.2f [%.2f r/s]\033[K\r\n"
+                "%s -> %.2f [%.2f r/s]\033[K\r\n"
+                "--------------------\033[K\r\n"
+                "%s_\033[K\r\n"
+                "--------------------\033[K\r\n"
+                "%s"
+                "\033[0J",
+                arm_big_angle_ok ? current_angle1_str : "UNKNOWN", target_angle1, speed1, // 如果没读到角度，显示UNKNOWN
+                arm_small_angle_ok ? current_angle2_str : "UNKNOWN", target_angle2, speed2,
+                rx_buffer,
+                control_info_buffer);
+        HAL_UART_Transmit(&huart1, (uint8_t *)tx_buffer, strlen(tx_buffer), 100);
       }
     }
 
+    // char str2[64];
+
+    // sprintf(str2, "%.03f | %.03f\r\n", (float)current_angle1, (float)current_angle2);
+
+    // HAL_UART_Transmit(&huart1, (uint8_t *)str2, strlen(str2), 100);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -902,17 +829,17 @@ int main(void)
 }
 
 /**
-  * @brief System Clock Configuration
-  * @retval None
-  */
+ * @brief System Clock Configuration
+ * @retval None
+ */
 void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
+   * in the RCC_OscInitTypeDef structure.
+   */
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
@@ -926,9 +853,8 @@ void SystemClock_Config(void)
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+   */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
@@ -941,10 +867,10 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief I2C1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief I2C1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_I2C1_Init(void)
 {
 
@@ -971,14 +897,13 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
-
 }
 
 /**
-  * @brief I2C2 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief I2C2 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_I2C2_Init(void)
 {
 
@@ -1005,14 +930,13 @@ static void MX_I2C2_Init(void)
   /* USER CODE BEGIN I2C2_Init 2 */
 
   /* USER CODE END I2C2_Init 2 */
-
 }
 
 /**
-  * @brief SPI2 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief SPI2 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_SPI2_Init(void)
 {
 
@@ -1043,14 +967,13 @@ static void MX_SPI2_Init(void)
   /* USER CODE BEGIN SPI2_Init 2 */
 
   /* USER CODE END SPI2_Init 2 */
-
 }
 
 /**
-  * @brief TIM1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief TIM1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_TIM1_Init(void)
 {
 
@@ -1089,14 +1012,13 @@ static void MX_TIM1_Init(void)
   /* USER CODE BEGIN TIM1_Init 2 */
 
   /* USER CODE END TIM1_Init 2 */
-
 }
 
 /**
-  * @brief TIM2 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief TIM2 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_TIM2_Init(void)
 {
 
@@ -1148,14 +1070,13 @@ static void MX_TIM2_Init(void)
 
   /* USER CODE END TIM2_Init 2 */
   HAL_TIM_MspPostInit(&htim2);
-
 }
 
 /**
-  * @brief TIM3 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief TIM3 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_TIM3_Init(void)
 {
 
@@ -1207,14 +1128,13 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 2 */
   HAL_TIM_MspPostInit(&htim3);
-
 }
 
 /**
-  * @brief TIM4 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief TIM4 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_TIM4_Init(void)
 {
 
@@ -1266,14 +1186,13 @@ static void MX_TIM4_Init(void)
 
   /* USER CODE END TIM4_Init 2 */
   HAL_TIM_MspPostInit(&htim4);
-
 }
 
 /**
-  * @brief USART1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief USART1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_USART1_UART_Init(void)
 {
 
@@ -1299,30 +1218,13 @@ static void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 2 */
 
   /* USER CODE END USART1_Init 2 */
-
 }
 
 /**
-  * Enable DMA controller clock
-  */
-static void MX_DMA_Init(void)
-{
-
-  /* DMA controller clock enable */
-  __HAL_RCC_DMA1_CLK_ENABLE();
-
-  /* DMA interrupt init */
-  /* DMA1_Channel4_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel4_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel4_IRQn);
-
-}
-
-/**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief GPIO Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -1336,23 +1238,23 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, M1_DIR_Pin|M2_DIR_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, M1_DIR_Pin | M2_DIR_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(CLAW_DIR_GPIO_Port, CLAW_DIR_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, CLAW_CS_Pin|CLAW_EN_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, CLAW_CS_Pin | CLAW_EN_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pins : M1_DIR_Pin M2_DIR_Pin */
-  GPIO_InitStruct.Pin = M1_DIR_Pin|M2_DIR_Pin;
+  GPIO_InitStruct.Pin = M1_DIR_Pin | M2_DIR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pins : CLAW_DIR_Pin CLAW_CS_Pin CLAW_EN_Pin */
-  GPIO_InitStruct.Pin = CLAW_DIR_Pin|CLAW_CS_Pin|CLAW_EN_Pin;
+  GPIO_InitStruct.Pin = CLAW_DIR_Pin | CLAW_CS_Pin | CLAW_EN_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -1368,9 +1270,9 @@ static void MX_GPIO_Init(void)
 /* USER CODE END 4 */
 
 /**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
+ * @brief  This function is executed in case of error occurrence.
+ * @retval None
+ */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
@@ -1383,12 +1285,12 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
+ * @brief  Reports the name of the source file and the source line number
+ *         where the assert_param error has occurred.
+ * @param  file: pointer to the source file name
+ * @param  line: assert_param error line source number
+ * @retval None
+ */
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
