@@ -10,7 +10,7 @@
   <br><sub>左为第二版 SolidWorks 总装，右为机械臂原型的同步带、腕端与接线。</sub>
 </p>
 
-[机械与控制](#机械与控制) · [末端工具](#末端工具) · [实物演示](#实物演示) · [快速上手](#快速上手) · [考核任务](#考核任务) · [当前能力与后续](#当前能力与后续) · [制作现场与校园](#制作现场与校园)
+[机械与控制](#机械与控制) · [末端工具](#末端工具) · [实物演示](#实物演示) · [快速上手](#快速上手) · [考核任务](#考核任务) · [当前能力与后续](#当前能力与后续) · [考核现场与校园](#考核现场与校园)
 
 ## 机械与控制
 
@@ -62,9 +62,11 @@ DRV8825 按 1/16 细分驱动步进电机。装在电机轴侧的 AS5047P 通过
 21 秒实拍记录了柔性夹爪接近桌面上的蓝色小件并抓取的过程。点击截帧或下方链接打开原视频。
 
 <p align="center">
+  <img src="assets/rr-arm/rr-arm-full-prototype.jpg" height="300" alt="装有柔性夹爪的 RR 机械臂整机实拍，可见同步带和底座电控">
   <a href="assets/rr-arm/light-object-demo.mp4">
-    <img src="assets/rr-arm/light-object-demo-frame.jpg" width="190" alt="演示截帧，夹爪指尖夹住蓝色小件，点击打开视频">
+    <img src="assets/rr-arm/light-object-demo-frame.jpg" height="300" alt="演示截帧，夹爪指尖夹住蓝色小件，点击打开视频">
   </a>
+  <br><sub>左为装上柔性夹爪的整机实拍，右为轻件抓取演示截帧。</sub>
 </p>
 
 [打开轻件抓取演示（MP4，21 秒）](assets/rr-arm/light-object-demo.mp4)
@@ -122,18 +124,16 @@ assets/rr-arm/   第二版 CAD 视图、原型照片和抓取演示
 
 总装与滑块视图、末端工具实拍取自第二版工程报告和 11 月 27 日的最终提交包。首页原型近照和演示视频来自团队后续实拍。
 
-## 制作现场与校园
-
-机械臂整机、实验室工作区与郑州大学校园实拍。
+## 考核现场与校园
 
 <p align="center">
-  <img src="assets/rr-arm/lab-workshop.jpg" height="255" alt="实验室工作区，工作台与铝型材设备">
-  <img src="assets/rr-arm/zzu-deep-blue-technology.jpg" height="255" alt="墙面标有郑州大学深蓝科技部的室内空间">
-  <br><sub>左为实验室工作区，右为郑州大学深蓝科技部。</sub>
+  <img src="assets/rr-arm/lab-workshop.jpg" height="255" alt="郑州大学机院机器人步态训练实验室，两组在面试前调试的场地">
+  <img src="assets/rr-arm/zzu-deep-blue-technology.jpg" height="255" alt="面试地点隔壁的郑州大学深蓝科技部">
+  <br><sub>左为机院的机器人步态训练实验室。面试前，我们组和另一组在这里调试。右为面试地点隔壁的郑州大学深蓝科技部。</sub>
 </p>
 
 <p align="center">
-  <img src="assets/rr-arm/rr-arm-full-prototype.jpg" height="255" alt="装有柔性夹爪的 RR 机械臂整机实拍，可见同步带和底座电控">
-  <img src="assets/rr-arm/zzu-campus.jpg" height="255" alt="阳光下的郑州大学校园道路">
-  <br><sub>左为 RR 机械臂整机实拍，右为郑州大学校园一景。</sub>
+  <img src="assets/rr-arm/zzu-mechanical-entrance.jpg" height="255" alt="郑州大学机院大门">
+  <img src="assets/rr-arm/zzu-campus.jpg" height="255" alt="阳光穿过树梢的机院旁林荫路">
+  <br><sub>左为机院大门，右为机院旁阳光斜照的林荫路。</sub>
 </p>
