@@ -1,0 +1,26 @@
+# Keil build outputs and per-user state
+/firmware/MDK-ARM/1/
+*.uvguix.*
+*.uvoptx
+*.lst
+*.o
+*.d
+*.axf
+*.map
+*.crf
+*.dep
+*.iex
+
+# Editor and operating system temporary files
+Thumbs.db
+Desktop.ini
+.DS_Store
+~$*
+*.tmp
+*.log
+*.swp
+
+# Machine-local configuration
+.env
+.env.*
+!.env.example
