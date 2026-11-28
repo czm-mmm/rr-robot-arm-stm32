@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 int16_t AS5600_Read(uint8_t sensor_num);
+
 uint8_t AS5600_ReadTotalAngle(uint8_t id, float *angle);
 
 #endif

@@ -1,4 +1,4 @@
-// 对外接口：全部返回 0（失败）/ 1（成功）。
+// 对外接口：统一返回 0（失败）/ 1（成功）。
 #include "claw.h"
 #include "claw_port.h"
 #include "motor_ctrl.h"
@@ -39,4 +39,9 @@ ClawReply claw_set_open_reference(void)
   if (!initialized)
     return CLAW_FAIL;
   return Mc_Zero() ? CLAW_SUCCESS : CLAW_FAIL;
+}
+
+const char *claw_info_text(void)
+{
+  return Mc_InfoText();
 }
